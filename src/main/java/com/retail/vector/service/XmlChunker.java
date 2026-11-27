@@ -85,33 +85,108 @@ public class XmlChunker {
     }
 
     private List<String> chunkElementSafely(Element element, int targetChunks) throws Exception {
-        List<Node> allChildNodes = new ArrayList<>();
-        NodeList nodeList = element.getChildNodes();
-        for (int i = 0; i < nodeList.getLength(); i++) {
-            allChildNodes.add(nodeList.item(i));
+        List<Element> elementChunks = chunkElementVariants(element, targetChunks);
+        List<String> chunks = new ArrayList<>(elementChunks.size());
+        for (Element elementChunk : elementChunks) {
+            chunks.add(serializeNode(elementChunk));
+        }
+        return chunks;
+    }
+
+    private List<Element> chunkElementVariants(Element element, int targetChunks) throws Exception {
+        List<Node> childNodes = getChildNodes(element);
+        if (childNodes.isEmpty() || targetChunks <= 1) {
+            return List.of(cloneElement(element));
         }
 
-        if (allChildNodes.isEmpty() || targetChunks <= 1) {
-            return List.of(serializeNode(element));
-        }
+        List<List<Node>> groups = childNodes.size() > targetChunks
+                ? partitionNodesEvenly(childNodes, targetChunks)
+                : List.of(childNodes);
+        List<Element> chunks = new ArrayList<>();
 
-        List<List<Node>> partitionedGroups = partitionNodesEvenly(allChildNodes, targetChunks);
-        List<String> chunks = new ArrayList<>();
-
-        for (List<Node> group : partitionedGroups) {
-            if (group.isEmpty()) {
-                continue;
-            }
-            chunks.add(buildWrappedXmlChunk(element, group));
+        for (List<Node> group : groups) {
+            Element wrappedElement = createWrappedElement(element, group);
+            chunks.addAll(expandOversizedChildren(wrappedElement, targetChunks));
         }
 
         return chunks;
     }
 
+    private List<Element> expandOversizedChildren(Element element, int targetChunks) throws Exception {
+        List<Element> variants = new ArrayList<>(List.of(element));
+        List<Node> childNodes = getChildNodes(element);
+        int textChunkSize = Math.max(1, charThreshold);
+
+        for (int childIndex = 0; childIndex < childNodes.size(); childIndex++) {
+            Node child = childNodes.get(childIndex);
+            List<Node> replacements = new ArrayList<>();
+
+            if (child.getNodeType() == Node.TEXT_NODE && child.getNodeValue().length() > textChunkSize) {
+                for (String textChunk : splitTextChunks(child.getNodeValue(), textChunkSize)) {
+                    replacements.add(element.getOwnerDocument().createTextNode(textChunk));
+                }
+            } else if (child.getNodeType() == Node.ELEMENT_NODE) {
+                List<Element> nestedChunks = chunkElementVariants((Element) child, targetChunks);
+                if (nestedChunks.size() > 1) {
+                    replacements.addAll(nestedChunks);
+                }
+            }
+
+            if (replacements.size() <= 1) {
+                continue;
+            }
+
+            List<Element> expandedVariants = new ArrayList<>();
+            for (Element variant : variants) {
+                for (Node replacement : replacements) {
+                    Element expanded = cloneElement(variant);
+                    Node existingChild = expanded.getChildNodes().item(childIndex);
+                    Node importedReplacement = replacement.getNodeType() == Node.ELEMENT_NODE
+                            ? expanded.getOwnerDocument().importNode(replacement, true)
+                            : expanded.getOwnerDocument().createTextNode(replacement.getNodeValue());
+                    expanded.replaceChild(importedReplacement, existingChild);
+                    expandedVariants.add(expanded);
+                }
+            }
+            variants = expandedVariants;
+        }
+
+        return variants;
+    }
+
+    private List<Node> getChildNodes(Element element) {
+        List<Node> childNodes = new ArrayList<>();
+        NodeList nodeList = element.getChildNodes();
+        for (int i = 0; i < nodeList.getLength(); i++) {
+            childNodes.add(nodeList.item(i));
+        }
+        return childNodes;
+    }
+
+    private Element cloneElement(Element element) throws Exception {
+        Document document = newSecureDocumentBuilder().newDocument();
+        Element clone = (Element) document.importNode(element, true);
+        document.appendChild(clone);
+        return clone;
+    }
+
+    private Element createWrappedElement(Element root, List<Node> childNodes) throws Exception {
+        Document document = newSecureDocumentBuilder().newDocument();
+        Element wrappedRoot = document.createElementNS(root.getNamespaceURI(), root.getNodeName());
+        copyAttributes(root, wrappedRoot);
+        document.appendChild(wrappedRoot);
+
+        for (Node child : childNodes) {
+            wrappedRoot.appendChild(document.importNode(child, true));
+        }
+
+        return wrappedRoot;
+    }
+
     private List<List<Node>> partitionNodesEvenly(List<Node> nodes, int targetChunks) {
         List<List<Node>> groups = new ArrayList<>();
         int totalNodes = nodes.size();
-        
+
         int actualChunks = Math.min(targetChunks, totalNodes);
         int baseSize = totalNodes / actualChunks;
         int remainder = totalNodes % actualChunks;
@@ -135,29 +210,6 @@ public class XmlChunker {
         StringWriter writer = new StringWriter();
         transformer.transform(new DOMSource(node), new StreamResult(writer));
         return writer.toString();
-    }
-
-    private String buildWrappedXmlChunk(Element root, List<Node> childNodes) throws TransformerException {
-        try {
-            DocumentBuilder builder = newSecureDocumentBuilder();
-            Document chunkDocument = builder.newDocument();
-
-            Element chunkRoot = chunkDocument.createElementNS(root.getNamespaceURI(), root.getNodeName());
-            copyAttributes(root, chunkRoot);
-            chunkDocument.appendChild(chunkRoot);
-
-            for (Node child : childNodes) {
-                chunkRoot.appendChild(chunkDocument.importNode(child, true));
-            }
-
-            Transformer transformer = TransformerFactory.newInstance().newTransformer();
-            transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
-            StringWriter writer = new StringWriter();
-            transformer.transform(new DOMSource(chunkDocument), new StreamResult(writer));
-            return writer.toString();
-        } catch (Exception e) {
-            throw new TransformerException("Failed to build XML chunk", e);
-        }
     }
 
     private void copyAttributes(Element source, Element target) {
